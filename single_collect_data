@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+
+import glob
+import os
+import sys
+import time
+from queue import Queue, Empty
+import copy
+import numpy as np
+import cv2
+import json
+from datetime import datetime
+
+# 添加CARLA Python API路径
+try:
+    sys.path.append(glob.glob('../carla/dist/carla-*%d.%d-%s.egg' % (
+        sys.version_info.major,
+        sys.version_info.minor,
+        'win-amd64' if os.name == 'nt' else 'linux-x86_64'))[0])
+except IndexError:
+    pass
+
+import carla
+
+
+class SimpleDataCollector:
+    def __init__(self, host='127.0.0.1', port=2000, duration=10):
+        self.client = carla.Client(host, port)
+        self.client.set_timeout(10.0)
+        self.duration = duration
+        self.sensor_list = []
+        self.sensor_queue = Queue()
+
+        # 创建数据保存目录
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.save_path = f"collected_data_{timestamp}"
+        os.makedirs(self.save_path, exist_ok=True)
+        for folder in ['rgb', 'lidar', 'imu', 'gnss']:
+            os.makedirs(os.path.join(self.save_path, folder), exist_ok=True)
+
+        print(f"📊 数据将保存到: {self.save_path}")
+
+    def sensor_callback(self, sensor_data, sensor_name):
+        """传感器回调函数"""
+        self.sensor_queue.put((sensor_data.frame, sensor_name, sensor_data))
+
+    def attach_sensors_to_vehicle(self, vehicle):
+        """为车辆附加传感器"""
+        world = self.client.get_world()
+        blueprint_library = world.get_blueprint_library()
+
+        # RGB摄像头
+        cam_bp = blueprint_library.find('sensor.camera.rgb')
+        cam_bp.set_attribute("image_size_x", "640")
+        cam_bp.set_attribute("image_size_y", "480")
+        cam_bp.set_attribute("fov", "90")
+
+        camera = world.spawn_actor(
+            cam_bp,
+            carla.Transform(carla.Location(x=0.8, z=1.7)),
+            attach_to=vehicle
+        )
+        camera.listen(lambda data: self.sensor_callback(data, "rgb"))
+        self.sensor_list.append(camera)
+
+        # LiDAR
+        try:
+            lidar_bp = blueprint_library.find('sensor.lidar.ray_cast')
+            lidar_bp.set_attribute('channels', '32')
+            lidar_bp.set_attribute('points_per_second', '90000')
+            lidar_bp.set_attribute('range', '50')
+
+            lidar = world.spawn_actor(
+                lidar_bp,
+                carla.Transform(carla.Location(z=2.0)),
+                attach_to=vehicle
+            )
+            lidar.listen(lambda data: self.sensor_callback(data, "lidar"))
+            self.sensor_list.append(lidar)
+        except:
+            print("⚠️ LiDAR传感器创建失败，跳过")
+
+        # IMU
+        try:
+            imu_bp = blueprint_library.find('sensor.other.imu')
+            imu = world.spawn_actor(
+                imu_bp,
+                carla.Transform(carla.Location(z=1.7)),
+                attach_to=vehicle
+            )
+            imu.listen(lambda data: self.sensor_callback(data, "imu"))
+            self.sensor_list.append(imu)
+        except:
+            print("⚠️ IMU传感器创建失败，跳过")
+
+        # GNSS
+        try:
+            gnss_bp = blueprint_library.find('sensor.other.gnss')
+            gnss = world.spawn_actor(
+                gnss_bp,
+                carla.Transform(carla.Location(z=1.7)),
+                attach_to=vehicle
+            )
+            gnss.listen(lambda data: self.sensor_callback(data, "gnss"))
+            self.sensor_list.append(gnss)
+        except:
+            print("⚠️ GNSS传感器创建失败，跳过")
+
+        print(f"✅ 为车辆附加了 {len(self.sensor_list)} 个传感器")
+
+    def find_and_attach_to_vehicles(self):
+        """查找场景中的车辆并附加传感器"""
+        world = self.client.get_world()
+
+        # 等待场景稳定
+        time.sleep(2)
+
+        vehicles = world.get_actors().filter('vehicle.*')
+        if not vehicles:
+            print("❌ 场景中没有找到车辆")
+            return False
+
+        print(f"🚗 找到 {len(vehicles)} 辆车")
+
+        # 选择第一辆车进行数据收集
+        target_vehicle = vehicles[0]
+        print(f"📍 选择车辆: {target_vehicle.type_id} (ID: {target_vehicle.id})")
+
+        self.attach_sensors_to_vehicle(target_vehicle)
+        return True
+
+    def collect_data(self):
+        """收集数据主循环"""
+        print(f"🎬 开始收集数据，时长: {self.duration}秒")
+
+        start_time = time.time()
+        frame_count = 0
+
+        try:
+            while time.time() - start_time < self.duration:
+                # 处理传感器数据
+                try:
+                    s_frame, s_name, s_data = self.sensor_queue.get(timeout=1.0)
+                    self.save_sensor_data(s_frame, s_name, s_data)
+
+                    if s_name == "rgb":  # 以RGB帧为准计数
+                        frame_count += 1
+                        if frame_count % 10 == 0:
+                            elapsed = time.time() - start_time
+                            progress = (elapsed / self.duration) * 100
+                            print(f"📈 进度: {progress:.1f}% (收集了 {frame_count} 帧)")
+
+                except Empty:
+                    continue
+
+        except KeyboardInterrupt:
+            print("⚠️ 用户中断收集")
+
+        print(f"✅ 数据收集完成！共收集 {frame_count} 帧")
+        return frame_count > 0
+
+    def save_sensor_data(self, frame, sensor_name, sensor_data):
+        """保存传感器数据"""
+        try:
+            if sensor_name == "rgb":
+                # 保存RGB图像
+                array = np.frombuffer(sensor_data.raw_data, dtype=np.dtype("uint8"))
+                array = np.reshape(array, (sensor_data.height, sensor_data.width, 4))
+                array = array[:, :, :3][:, :, ::-1]  # BGRA -> RGB
+
+                filename = os.path.join(self.save_path, 'rgb', f'{frame:06d}.png')
+                cv2.imwrite(filename, array)
+
+            elif sensor_name == "lidar":
+                # 保存LiDAR点云
+                points = np.frombuffer(sensor_data.raw_data, dtype=np.dtype('f4'))
+                points = np.reshape(points, (int(points.shape[0] / 4), 4))
+
+                filename = os.path.join(self.save_path, 'lidar', f'{frame:06d}.npy')
+                np.save(filename, points)
+
+            elif sensor_name == "imu":
+                # 保存IMU数据
+                imu_data = {
+                    'frame': frame,
+                    'timestamp': sensor_data.timestamp,
+                    'compass': sensor_data.compass,
+                    'accelerometer': [
+                        sensor_data.accelerometer.x,
+                        sensor_data.accelerometer.y,
+                        sensor_data.accelerometer.z
+                    ],
+                    'gyroscope': [
+                        sensor_data.gyroscope.x,
+                        sensor_data.gyroscope.y,
+                        sensor_data.gyroscope.z
+                    ]
+                }
+
+                filename = os.path.join(self.save_path, 'imu', f'{frame:06d}.json')
+                with open(filename, 'w') as f:
+                    json.dump(imu_data, f, indent=2)
+
+            elif sensor_name == "gnss":
+                # 保存GNSS数据
+                gnss_data = {
+                    'frame': frame,
+                    'timestamp': sensor_data.timestamp,
+                    'latitude': sensor_data.latitude,
+                    'longitude': sensor_data.longitude,
+                    'altitude': sensor_data.altitude
+                }
+
+                filename = os.path.join(self.save_path, 'gnss', f'{frame:06d}.json')
+                with open(filename, 'w') as f:
+                    json.dump(gnss_data, f, indent=2)
+
+        except Exception as e:
+            print(f"⚠️ 保存 {sensor_name} 数据失败: {e}")
+
+    def cleanup(self):
+        """清理传感器"""
+        print("🧹 清理传感器...")
+        for sensor in self.sensor_list:
+            if sensor.is_alive:
+                sensor.destroy()
+        self.sensor_list.clear()
+
+    def run(self):
+        """运行数据收集"""
+        try:
+            if not self.find_and_attach_to_vehicles():
+                return False
+
+            # 等待传感器就绪
+            print("⏳ 等待传感器就绪...")
+            time.sleep(3)
+
+            success = self.collect_data()
+            return success
+
+        finally:
+            self.cleanup()
+
+
+def main():
+    """主函数"""
+    import argparse
+
+    parser = argparse.ArgumentParser(description='附加到现有CARLA场景的数据收集器')
+    parser.add_argument('--host', default='127.0.0.1', help='CARLA服务器地址')  
+    parser.add_argument('--port', type=int, default=2000, help='CARLA端口')
+    parser.add_argument('--duration', type=int, default=10, help='收集时长(秒)')
+
+    args = parser.parse_args()
+
+    print("🚀 启动简单数据收集器")
+    print(f"🔗 连接到: {args.host}:{args.port}")
+    print(f"⏰ 收集时长: {args.duration}秒")
+    print("-" * 50)
+
+    collector = SimpleDataCollector(args.host, args.port, args.duration)
+
+    success = collector.run()
+
+    if success:
+        print(f"🎉 数据收集完成！数据保存在: {collector.save_path}")
+    else:
+        print("❌ 数据收集失败")
+
+
+if __name__ == '__main__':
+    main()
